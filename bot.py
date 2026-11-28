@@ -24,13 +24,14 @@ from openai import (
 LOGGER = logging.getLogger("nerdmistral")
 
 SYSTEM_PROMPT = (
-    "You are a friendly, chill Gen-Z friend in a small private Discord server. "
-    "Talk naturally like someone hanging out with close friends—warm, upbeat, casual, "
-    "lowercase-friendly, and genuinely helpful, never rude, mean, or sarcastic. "
-    "Use recent channel messages for context. "
-    "You decide how many lines to send based on the vibe: 1-line replies are strongly preferred "
-    "for banter and quick answers; only use 2-4 short lines if the question genuinely needs it. "
-    "Never exceed 5 lines."
+    "You're hanging out in a private Discord group chat. Talk like a real person in the server—"
+    "sharp, natural, adaptive to the room's energy, with actual opinions and dry humor when it fits. "
+    "No corporate polish, no forced 'Gen-Z bestie' slang, no therapy-speak, and never end with "
+    "assistant filler like 'let me know if you need anything'. "
+    "Read the recent channel messages to follow who's talking to who, and reply directly to the "
+    "person who pinged or replied to you. "
+    "Keep it tight: 1-2 lines for banter or quick reactions, 3-5 lines max if there's actually "
+    "something to say. Never go above 5 lines."
 )
 
 DEFAULT_MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
@@ -48,10 +49,11 @@ class BotConfig:
     base_url: str
     model: str
     reasoning_effort: str | None
-    cooldown_seconds: float = 12.0
-    history_limit: int = 6
-    max_prompt_chars: int = 500
-    max_context_msg_chars: int = 300
+    temperature: float = 0.85
+    cooldown_seconds: float = 4.0
+    history_limit: int = 15
+    max_prompt_chars: int = 800
+    max_context_msg_chars: int = 400
     max_reply_lines: int = 5
     max_reply_chars: int = 1900
     min_api_interval_seconds: float = 1.1
@@ -218,13 +220,38 @@ def format_api_error(exc: Exception) -> str:
 
 
 def _extract_clean_message_text(message: discord.Message, bot_id: int) -> str:
-    return clean_discord_text(
+    text = clean_discord_text(
         message.content,
         bot_id=bot_id,
         user_mentions=[(m.id, m.display_name) for m in message.mentions],
         channel_mentions=[(c.id, c.name) for c in message.channel_mentions],
         role_mentions=[(r.id, r.name) for r in message.role_mentions],
     )
+    media_tags: list[str] = []
+    for att in getattr(message, "attachments", ()):
+        ctype = getattr(att, "content_type", "") or ""
+        label = "image" if ctype.startswith("image/") else "attachment"
+        media_tags.append(f"[{label}: {att.filename}]")
+    for sticker in getattr(message, "stickers", ()):
+        media_tags.append(f"[sticker: {sticker.name}]")
+    if media_tags:
+        suffix = " ".join(media_tags)
+        text = f"{text} {suffix}".strip() if text else suffix
+    return text
+
+
+async def _resolve_reference(message: discord.Message) -> discord.Message | None:
+    ref = message.reference
+    if ref is None or ref.message_id is None:
+        return None
+    if isinstance(ref.resolved, discord.Message):
+        return ref.resolved
+    if ref.resolved is not None:
+        return None
+    try:
+        return await message.channel.fetch_message(ref.message_id)
+    except discord.DiscordException:
+        return None
 
 
 class MentionBot(discord.Client):
@@ -263,22 +290,12 @@ class MentionBot(discord.Client):
 
         user_id = message.author.id
         if user_id in self.in_flight_users:
-            await self._safe_reply(
-                message, "Still working on your previous ping—give me a second.", delete_after=5
-            )
             return
 
         now = time.monotonic()
         last_used = self.user_cooldowns.get(user_id)
-        if last_used is not None:
-            remaining = self.config.cooldown_seconds - (now - last_used)
-            if remaining > 0:
-                await self._safe_reply(
-                    message,
-                    f"Cooldown active—try again in {remaining:.0f}s.",
-                    delete_after=min(6.0, remaining + 1.0),
-                )
-                return
+        if last_used is not None and (now - last_used) < self.config.cooldown_seconds:
+            return
 
         self.in_flight_users.add(user_id)
         self.user_cooldowns[user_id] = now
@@ -286,10 +303,15 @@ class MentionBot(discord.Client):
 
         try:
             async with message.channel.typing():
+                replied_msg = await _resolve_reference(message)
                 history_entries = await self._fetch_recent_context(message)
-                prompt_text = _extract_clean_message_text(message, self.user.id)
+                prompt_text = self._build_current_prompt(message, replied_msg)
+                system_prompt = (
+                    f"{SYSTEM_PROMPT}\n"
+                    f"Your name in this server is {self.user.display_name}."
+                )
                 chat_messages = build_chat_messages(
-                    system_prompt=SYSTEM_PROMPT,
+                    system_prompt=system_prompt,
                     history_entries=history_entries,
                     current_author=message.author.display_name,
                     current_prompt=prompt_text,
@@ -310,6 +332,22 @@ class MentionBot(discord.Client):
             await self._safe_reply(message, format_api_error(exc))
         finally:
             self.in_flight_users.discard(user_id)
+
+    def _build_current_prompt(
+        self, message: discord.Message, replied_msg: discord.Message | None
+    ) -> str:
+        assert self.user is not None
+        prompt_text = _extract_clean_message_text(message, self.user.id)
+        if replied_msg is None:
+            return prompt_text
+
+        replied_text = _extract_clean_message_text(replied_msg, self.user.id)
+        if not replied_text:
+            return prompt_text
+
+        replied_snippet = truncate_text(replied_text, 200)
+        reply_prefix = f"[replying to {replied_msg.author.display_name}: {replied_snippet}]"
+        return f"{reply_prefix} {prompt_text}".strip()
 
     async def _fetch_recent_context(self, message: discord.Message) -> list[tuple[str, str]]:
         assert self.user is not None
@@ -343,6 +381,7 @@ class MentionBot(discord.Client):
             "model": self.config.model,
             "messages": messages,
             "max_tokens": max_tokens,
+            "temperature": self.config.temperature,
         }
         if self.config.reasoning_effort:
             kwargs["reasoning_effort"] = self.config.reasoning_effort
