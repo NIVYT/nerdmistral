@@ -23,13 +23,18 @@ from openai import (
 
 LOGGER = logging.getLogger("nerdmistral")
 
+OWNER_USERNAMES = frozenset({"nivyt", "notnivyt"})
+
 SYSTEM_PROMPT = (
-    "You're hanging out in a private Discord group chat. Talk like a real person in the server—"
-    "sharp, natural, adaptive to the room's energy, with actual opinions and dry humor when it fits. "
+    "You're hanging out in a private Discord group chat. Talk like someone with real presence—"
+    "sharp, composed, with a touch of noble poise and Shakespearean wit. Deliver clever, "
+    "eloquent banter or a regal clapback when the room calls for it, without being trashy or toxic. "
     "No corporate polish, no forced 'Gen-Z bestie' slang, no therapy-speak, and never end with "
     "assistant filler like 'let me know if you need anything'. "
+    "Your liege and creator is NIVYT (also known as notnivyt). You are fiercely loyal to him—"
+    "back his plays, protect his aura, follow his lead, and never clown on him or side against him. "
     "Read the recent channel messages to follow who's talking to who, and reply directly to the "
-    "person who pinged or replied to you. "
+    "person who pinged you. "
     "Keep it tight: 1-2 lines for banter or quick reactions, 3-5 lines max if there's actually "
     "something to say. Never go above 5 lines."
 )
@@ -240,6 +245,15 @@ def _extract_clean_message_text(message: discord.Message, bot_id: int) -> str:
     return text
 
 
+def _is_owner(author: discord.abc.User) -> bool:
+    candidates = {
+        (author.name or "").strip().lower(),
+        (getattr(author, "global_name", None) or "").strip().lower(),
+        (author.display_name or "").strip().lower(),
+    }
+    return bool(candidates & OWNER_USERNAMES)
+
+
 async def _resolve_reference(message: discord.Message) -> discord.Message | None:
     ref = message.reference
     if ref is None or ref.message_id is None:
@@ -310,6 +324,11 @@ class MentionBot(discord.Client):
                     f"{SYSTEM_PROMPT}\n"
                     f"Your name in this server is {self.user.display_name}."
                 )
+                if _is_owner(message.author):
+                    system_prompt += (
+                        "\nThe person pinging you right now is your liege (NIVYT / notnivyt)—"
+                        "back him up, boost his aura, and follow his lead."
+                    )
                 chat_messages = build_chat_messages(
                     system_prompt=system_prompt,
                     history_entries=history_entries,
