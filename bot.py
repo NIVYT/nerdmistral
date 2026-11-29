@@ -391,6 +391,8 @@ def _serialize_assistant_message(message: Any) -> dict[str, Any]:
             if noisy_key in dumped and not dumped[noisy_key]:
                 dumped.pop(noisy_key, None)
         dumped.setdefault("role", "assistant")
+        if "content" not in dumped:
+            dumped["content"] = None
         return dumped
 
     serialized_calls: list[dict[str, Any]] = []
@@ -408,11 +410,11 @@ def _serialize_assistant_message(message: Any) -> dict[str, Any]:
             tc_dict["extra_content"] = extra_content
         serialized_calls.append(tc_dict)
 
-    payload: dict[str, Any] = {"role": "assistant", "tool_calls": serialized_calls}
-    content = getattr(message, "content", None)
-    if content is not None:
-        payload["content"] = content
-    return payload
+    return {
+        "role": "assistant",
+        "content": getattr(message, "content", None),
+        "tool_calls": serialized_calls,
+    }
 
 
 class MentionBot(discord.Client):
@@ -635,8 +637,10 @@ class MentionBot(discord.Client):
         )
 
     async def _generate_reply(self, messages: Sequence[dict[str, Any]]) -> str:
-        # Gemini thinking models share max_tokens with hidden thinking tokens, so leave headroom.
-        max_tokens = 2048 if self.config.reasoning_effort else 550
+        # Gemini thinking models and reasoning endpoints share output tokens with internal
+        # thinking tokens. Use 4096 (or 8192 if reasoning_effort is set) so chain-of-thought
+        # never exhausts the token budget before the visible reply is generated.
+        max_tokens = 8192 if self.config.reasoning_effort else 4096
         working_messages: list[dict[str, Any]] = list(messages)
         max_tool_rounds = 2 if self.config.search.enabled else 0
 
@@ -680,9 +684,11 @@ class MentionBot(discord.Client):
                         tool_output = await self._execute_tool_call(tc)
                     else:
                         tool_output = "Tool call skipped (per-turn search limit reached)."
+                    fn_name = getattr(getattr(tc, "function", None), "name", None) or WEB_SEARCH_TOOL_NAME
                     working_messages.append(
                         {
                             "role": "tool",
+                            "name": fn_name,
                             "tool_call_id": tc.id,
                             "content": tool_output,
                         }
@@ -691,7 +697,11 @@ class MentionBot(discord.Client):
 
             content = choice.message.content or ""
             if not content:
-                LOGGER.warning("LLM returned empty content (finish_reason=%s)", choice.finish_reason)
+                LOGGER.warning(
+                    "LLM returned empty content (finish_reason=%s, model=%s)",
+                    choice.finish_reason,
+                    self.config.model,
+                )
             return content
 
         return ""
