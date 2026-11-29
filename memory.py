@@ -174,7 +174,7 @@ def _extract_json_object(payload_text: str) -> dict[str, object] | None:
 
 
 def split_reply_and_memory(raw_text: str) -> tuple[str, MemoryUpdate | None]:
-    """Separate user-visible reply text from an optional trailing <<<MEMORY>>> JSON block."""
+    """Separate user-visible reply text from an optional <<<MEMORY>>> JSON block placed anywhere."""
     marker_match = re.search(re.escape(MEMORY_MARKER), raw_text, flags=re.IGNORECASE)
     if marker_match is None:
         # Strip any truncated trailing marker prefix (e.g. "<<<MEM") so raw tags never reach chat.
@@ -186,11 +186,32 @@ def split_reply_and_memory(raw_text: str) -> tuple[str, MemoryUpdate | None]:
         )
         return cleaned.strip(), None
 
-    reply_text = raw_text[: marker_match.start()].strip()
-    payload_text = raw_text[marker_match.end() :].strip()
+    after_marker = raw_text[marker_match.end() :]
+    # Check if there is a JSON code block or raw JSON object
+    code_block_match = re.search(
+        r"^\s*```(?:json)?\s*(\{.*?\})\s*```", after_marker, flags=re.DOTALL | re.IGNORECASE
+    )
+    if code_block_match:
+        payload_text = code_block_match.group(1)
+        removed_end = marker_match.end() + code_block_match.end()
+    else:
+        json_obj_match = re.search(r"^\s*(\{.*?\})", after_marker, flags=re.DOTALL)
+        if json_obj_match:
+            payload_text = json_obj_match.group(1)
+            removed_end = marker_match.end() + json_obj_match.end()
+        else:
+            payload_text = after_marker.strip()
+            removed_end = len(raw_text)
+
+    # Remaining text without the memory tag or its payload
+    before_part = raw_text[: marker_match.start()]
+    after_part = raw_text[removed_end:]
+    reply_text = f"{before_part}\n{after_part}".strip()
+    reply_text = re.sub(r"\n{3,}", "\n\n", reply_text).strip()
+
     parsed = _extract_json_object(payload_text)
     if parsed is None:
-        return reply_text, None
+        return reply_text or raw_text.strip(), None
 
     def _opt_str(key: str, max_chars: int) -> str | None:
         val = parsed.get(key)

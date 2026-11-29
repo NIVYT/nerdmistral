@@ -142,6 +142,14 @@ class MemorySystemTest(unittest.TestCase):
         self.assertEqual(update.behavior, "Thanked the bot kindly.")
         self.assertEqual(update.remember, ("Plays mid lane", "Prefers concise Python tips"))
 
+    def test_split_reply_and_memory_handles_leading_memory_block(self) -> None:
+        raw = '<<<MEMORY>>>{"attitude": "warm"}\nGood morrow, good sir! The answer is 42.'
+        reply, update = split_reply_and_memory(raw)
+        self.assertEqual(reply, "Good morrow, good sir! The answer is 42.")
+        self.assertIsNotNone(update)
+        assert update is not None
+        self.assertEqual(update.attitude, "warm")
+
     def test_split_reply_and_memory_strips_partial_or_bad_marker(self) -> None:
         truncated_marker = "Well met, traveler.\n<<<MEM"
         reply, update = split_reply_and_memory(truncated_marker)

@@ -66,7 +66,8 @@ SYSTEM_PROMPT = (
 )
 
 MEMORY_INSTRUCTION = (
-    f"After your Discord reply, you may optionally add one final line starting with {MEMORY_MARKER} "
+    "First, compose and write your complete, in-character Discord reply. "
+    f"At the very end of your response, you may optionally append one final line starting with {MEMORY_MARKER} "
     "followed by single-line JSON if you noticed something worth remembering about this person "
     "this interaction — how they treated you, something they said about themselves, a preference. "
     'Allowed JSON keys: "attitude" (how they acted toward you today), '
@@ -75,7 +76,7 @@ MEMORY_INSTRUCTION = (
     '"behavior" (one honest note <=120 chars — write it like a private journal entry, e.g. '
     '"Was short and snappy, clearly in a bad mood" or "Actually pretty funny today, loosened up"), '
     '"remember" (array of 0-2 facts <=120 chars each — things about *them*, not the conversation). '
-    f"Omit {MEMORY_MARKER} entirely if nothing notable happened. "
+    f"Never start your response with {MEMORY_MARKER}. Omit {MEMORY_MARKER} entirely if nothing notable happened. "
     f"Never mention {MEMORY_MARKER} or JSON in your visible reply."
 )
 
@@ -535,6 +536,13 @@ class MentionBot(discord.Client):
                 )
                 raw_reply = await self._generate_reply(chat_messages)
                 reply_text, memory_update = split_reply_and_memory(raw_reply)
+                if not reply_text and raw_reply:
+                    # Strip any json or memory marker and use raw_reply as fallback
+                    stripped = re.sub(
+                        rf"{re.escape(MEMORY_MARKER)}.*", "", raw_reply, flags=re.DOTALL | re.IGNORECASE
+                    ).strip()
+                    reply_text = stripped or raw_reply.strip()
+
                 final_reply = clamp_reply(
                     reply_text,
                     max_lines=self.config.max_reply_lines,
@@ -642,7 +650,7 @@ class MentionBot(discord.Client):
         # never exhausts the token budget before the visible reply is generated.
         max_tokens = 8192 if self.config.reasoning_effort else 4096
         working_messages: list[dict[str, Any]] = list(messages)
-        max_tool_rounds = 2 if self.config.search.enabled else 0
+        max_tool_rounds = 1 if self.config.search.enabled else 0
 
         for round_idx in range(max_tool_rounds + 1):
             allow_tools = self.config.search.enabled and round_idx < max_tool_rounds
@@ -702,6 +710,18 @@ class MentionBot(discord.Client):
                     choice.finish_reason,
                     self.config.model,
                 )
+                if round_idx > 0:
+                    # If empty after a tool round, prompt the model directly for the answer
+                    working_messages.append(
+                        {"role": "user", "content": "Answer directly in 1-3 lines based on the search results."}
+                    )
+                    kwargs["messages"] = working_messages
+                    kwargs.pop("tools", None)
+                    kwargs.pop("tool_choice", None)
+                    await self._pace_api_call()
+                    retry_resp = await self.llm.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+                    if retry_resp.choices:
+                        content = retry_resp.choices[0].message.content or ""
             return content
 
         return ""
