@@ -3,6 +3,12 @@
 .env.*
 !.env.example
 
+# Persistent bot memory files (user interaction logs)
+memory.json
+*.memory.json
+memory.json.tmp
+memory.json.corrupt
+
 # Python virtual environments and caches
 .venv/
 venv/

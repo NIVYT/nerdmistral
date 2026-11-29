@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import os
+from pathlib import Path
 import re
 import time
+from urllib.parse import urlparse
 
 import discord
 from dotenv import load_dotenv
@@ -18,8 +20,11 @@ from openai import (
     APITimeoutError,
     AsyncOpenAI,
     AuthenticationError,
+    OpenAIError,
     RateLimitError,
 )
+
+from memory import MEMORY_MARKER, MemoryStore, split_reply_and_memory
 
 LOGGER = logging.getLogger("nerdmistral")
 
@@ -32,16 +37,47 @@ SYSTEM_PROMPT = (
     "'good sir', 'my lord', 'nay', or 'alas', not full old English). "
     "Keep a calm, classy vibe: polite, composed, and witty when it fits, never toxic or trashy. "
     "No corporate polish or filler like 'let me know if you need anything'. "
+    "Match how people treat you: be warm and generous with regulars who are kind to you, "
+    "polite with newcomers, and cool, dry, and firm (never toxic) with people who have been "
+    "rude to you unless they change their tune. "
     "Your boss and creator is NIVYT (also known as notnivyt). Always be loyal to him, "
     "follow his orders, back him up, and never roast or disrespect him. "
-    "Read the recent channel messages for context, and reply directly to the person who pinged you. "
+    "Read the recent channel messages and memory context, and reply directly to the person who pinged you. "
     "Keep it short: 1-2 lines for casual chat, 3-5 lines max if needed. Never go above 5 lines."
+)
+
+MEMORY_INSTRUCTION = (
+    f"After your Discord reply, you may optionally add one final line starting with {MEMORY_MARKER} "
+    "followed by single-line JSON if you noticed how this person treated you or learned a fact/preference "
+    'about them. Allowed JSON keys: "attitude" (how they acted toward you), '
+    '"stance" (how you should treat them back), '
+    '"relationship" (stranger|acquaintance|friendly|close|guarded|cold), '
+    '"behavior" (one short note <=120 chars on how they acted toward you), '
+    '"remember" (array of 0-2 short facts <=120 chars each). '
+    f"Omit {MEMORY_MARKER} if nothing notable happened. Never mention {MEMORY_MARKER} or JSON in your reply."
 )
 
 DEFAULT_MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
 DEFAULT_MISTRAL_MODEL = "mistral-small-latest"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+def _default_memory_path() -> Path:
+    return Path(__file__).resolve().parent / "memory.json"
+
+
+def _parse_owner_ids(raw: str) -> frozenset[int]:
+    ids: set[int] = set()
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        if cleaned.isdigit():
+            ids.add(int(cleaned))
+        else:
+            LOGGER.warning("Ignoring non-numeric OWNER_USER_IDS entry: %r", cleaned)
+    return frozenset(ids)
 
 
 @dataclass(frozen=True)
@@ -53,6 +89,8 @@ class BotConfig:
     base_url: str
     model: str
     reasoning_effort: str | None
+    memory_file: Path = field(default_factory=_default_memory_path)
+    owner_ids: frozenset[int] = field(default_factory=frozenset)
     temperature: float = 0.85
     cooldown_seconds: float = 4.0
     history_limit: int = 15
@@ -84,7 +122,9 @@ def load_config() -> BotConfig:
     base_url = os.getenv("LLM_BASE_URL", "").strip() or (
         DEFAULT_GEMINI_BASE_URL if using_gemini_by_default else DEFAULT_MISTRAL_BASE_URL
     )
-    is_gemini = "generativelanguage.googleapis.com" in base_url
+    hostname = (urlparse(base_url).hostname or "").lower()
+    is_gemini = hostname == "generativelanguage.googleapis.com"
+    is_mistral = hostname == "api.mistral.ai"
 
     model = os.getenv("LLM_MODEL", "").strip() or (
         DEFAULT_GEMINI_MODEL if is_gemini else DEFAULT_MISTRAL_MODEL
@@ -92,8 +132,12 @@ def load_config() -> BotConfig:
     reasoning_effort_raw = os.getenv("LLM_REASONING_EFFORT", "").strip()
     reasoning_effort = reasoning_effort_raw or ("low" if is_gemini else None)
 
+    memory_raw = os.getenv("MEMORY_FILE_PATH", "").strip()
+    memory_file = Path(memory_raw) if memory_raw else _default_memory_path()
+    owner_ids = _parse_owner_ids(os.getenv("OWNER_USER_IDS", ""))
+
     # Mistral's free Experiment tier enforces 1 req/s, so pace concurrent calls slightly above 1s.
-    min_interval = 1.1 if "api.mistral.ai" in base_url else 0.0
+    min_interval = 1.1 if is_mistral else 0.0
 
     return BotConfig(
         discord_token=discord_token,
@@ -101,6 +145,8 @@ def load_config() -> BotConfig:
         base_url=base_url,
         model=model,
         reasoning_effort=reasoning_effort,
+        memory_file=memory_file,
+        owner_ids=owner_ids,
         min_api_interval_seconds=min_interval,
     )
 
@@ -116,11 +162,12 @@ def clean_discord_text(
     cleaned = re.sub(rf"<@!?{bot_id}>", "", text)
     for uid, display_name in user_mentions:
         if uid != bot_id:
-            cleaned = re.sub(rf"<@!?{uid}>", f"@{display_name}", cleaned)
+            cleaned = re.sub(rf"<@!?{uid}>", lambda _, name=display_name: f"@{name}", cleaned)
     for cid, name in channel_mentions:
         cleaned = cleaned.replace(f"<#{cid}>", f"#{name}")
     for rid, name in role_mentions:
         cleaned = cleaned.replace(f"<@&{rid}>", f"@{name}")
+    cleaned = re.sub(r"<a?:([a-zA-Z0-9_]+):\d+>", r":\1:", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     return cleaned.strip()
 
@@ -133,7 +180,25 @@ def truncate_text(text: str, max_chars: int) -> str:
     return stripped[: max(0, max_chars - 1)].rstrip() + "…"
 
 
-def clamp_reply(text: str, max_lines: int = 6, max_chars: int = 1900) -> str:
+def _balance_code_fences(text: str) -> str:
+    """Remove or strip an unclosed trailing triple-backtick code block."""
+    if text.count("```") % 2 == 0:
+        return text
+
+    lines = text.splitlines()
+    fence_idx = next(
+        (i for i in range(len(lines) - 1, -1, -1) if "```" in lines[i]),
+        None,
+    )
+    if fence_idx is not None and fence_idx > 0:
+        lines = lines[:fence_idx]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return "\n".join(lines)
+    return text.replace("```", "").strip()
+
+
+def clamp_reply(text: str, max_lines: int = 5, max_chars: int = 1900) -> str:
     """Enforce a hard line count and Discord-safe character limit on model output."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
@@ -146,23 +211,10 @@ def clamp_reply(text: str, max_lines: int = 6, max_chars: int = 1900) -> str:
     while lines and not lines[-1].strip():
         lines.pop()
 
-    # Avoid leaving an unclosed triple-backtick code block if a reply was clamped mid-block.
-    joined = "\n".join(lines)
-    if joined.count("```") % 2 == 1:
-        fence_idx = next(
-            (i for i in range(len(lines) - 1, -1, -1) if "```" in lines[i]),
-            None,
-        )
-        if fence_idx is not None and fence_idx > 0:
-            lines = lines[:fence_idx]
-            while lines and not lines[-1].strip():
-                lines.pop()
-            joined = "\n".join(lines)
-        else:
-            joined = joined.replace("```", "").strip()
-
+    joined = _balance_code_fences("\n".join(lines))
     if len(joined) > max_chars:
         joined = joined[: max_chars - 1].rstrip() + "…"
+        joined = _balance_code_fences(joined)
 
     return joined or "I came up empty—try rephrasing that."
 
@@ -172,8 +224,8 @@ def build_chat_messages(
     history_entries: Sequence[tuple[str, str]],
     current_author: str,
     current_prompt: str,
-    max_context_chars: int = 300,
-    max_prompt_chars: int = 500,
+    max_context_chars: int = 400,
+    max_prompt_chars: int = 800,
 ) -> list[dict[str, str]]:
     """Build strictly alternating system/user/assistant messages for OpenAI-compatible APIs."""
     raw_turns: list[tuple[str, str]] = []
@@ -208,6 +260,22 @@ def build_chat_messages(
     return [{"role": "system", "content": system_prompt}, *merged_turns]
 
 
+_CANNED_ERROR_REPLIES = frozenset(
+    {
+        "Rate-limited right now—wait a few seconds and try again.",
+        "API authentication failed. The bot owner needs to check the API key.",
+        "The AI took too long to reply—try again in a moment.",
+        "Couldn't reach the AI service right now. Try again shortly.",
+        "Something went wrong while generating a reply.",
+        "I came up empty—try rephrasing that.",
+    }
+)
+
+
+def _is_canned_error_reply(text: str) -> bool:
+    return text in _CANNED_ERROR_REPLIES or text.startswith("The AI service returned an error (HTTP ")
+
+
 def format_api_error(exc: Exception) -> str:
     """Convert upstream API exceptions into safe Discord replies with zero secret leakage."""
     if isinstance(exc, RateLimitError):
@@ -238,19 +306,26 @@ def _extract_clean_message_text(message: discord.Message, bot_id: int) -> str:
         media_tags.append(f"[{label}: {att.filename}]")
     for sticker in getattr(message, "stickers", ()):
         media_tags.append(f"[sticker: {sticker.name}]")
+    if not text and not media_tags:
+        for embed in getattr(message, "embeds", ()):
+            title = (getattr(embed, "title", None) or "").strip()
+            desc = (getattr(embed, "description", None) or "").strip()
+            snippet = " - ".join(part for part in (title, desc) if part)
+            if snippet:
+                media_tags.append(f"[embed: {truncate_text(snippet, 120)}]")
+                break
     if media_tags:
         suffix = " ".join(media_tags)
         text = f"{text} {suffix}".strip() if text else suffix
     return text
 
 
-def _is_owner(author: discord.abc.User) -> bool:
-    candidates = {
-        (author.name or "").strip().lower(),
-        (getattr(author, "global_name", None) or "").strip().lower(),
-        (author.display_name or "").strip().lower(),
-    }
-    return bool(candidates & OWNER_USERNAMES)
+def _is_owner(author: discord.abc.User, owner_ids: frozenset[int] = frozenset()) -> bool:
+    if owner_ids and author.id in owner_ids:
+        return True
+    # Only check unique Discord @username (never mutable server nicknames / display names).
+    username = (author.name or "").strip().lower()
+    return username in OWNER_USERNAMES
 
 
 async def _resolve_reference(message: discord.Message) -> discord.Message | None:
@@ -276,6 +351,8 @@ class MentionBot(discord.Client):
         super().__init__(intents=intents)
 
         self.config = config
+        self.memory = MemoryStore(config.memory_file)
+        self.memory.load_or_create()
         self.llm = AsyncOpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
@@ -289,10 +366,11 @@ class MentionBot(discord.Client):
 
     async def on_ready(self) -> None:
         LOGGER.info(
-            "Bot online as %s (model=%s, endpoint=%s)",
+            "Bot online as %s (model=%s, endpoint=%s, memory=%s)",
             self.user,
             self.config.model,
             self.config.base_url,
+            self.config.memory_file,
         )
 
     async def on_message(self, message: discord.Message) -> None:
@@ -319,36 +397,81 @@ class MentionBot(discord.Client):
                 replied_msg = await _resolve_reference(message)
                 history_entries = await self._fetch_recent_context(message)
                 prompt_text = self._build_current_prompt(message, replied_msg)
-                system_prompt = (
-                    f"{SYSTEM_PROMPT}\n"
-                    f"Your name in this server is {self.user.display_name}.\n"
-                    f"You are replying to {message.author.display_name} right now."
+                is_owner = _is_owner(message.author, self.config.owner_ids)
+                bot_display_name = (
+                    message.guild.me.display_name
+                    if message.guild is not None and message.guild.me is not None
+                    else self.user.display_name
                 )
-                if _is_owner(message.author):
-                    system_prompt += (
-                        "\nThis message is from your boss (NIVYT / notnivyt)—"
+                memory_context = self.memory.format_context(
+                    user_id=user_id,
+                    role_label="current speaker",
+                    is_owner=is_owner,
+                )
+                system_parts = [
+                    SYSTEM_PROMPT,
+                    f"Your name in this chat is {bot_display_name}.",
+                    memory_context,
+                ]
+                if (
+                    replied_msg is not None
+                    and not replied_msg.author.bot
+                    and replied_msg.author.id != user_id
+                    and self.memory.get_user(replied_msg.author.id) is not None
+                ):
+                    system_parts.append(
+                        self.memory.format_context(
+                            user_id=replied_msg.author.id,
+                            role_label="replied-to user",
+                            is_owner=_is_owner(replied_msg.author, self.config.owner_ids),
+                        )
+                    )
+                if is_owner:
+                    system_parts.append(
+                        "The current speaker is your verified boss (NIVYT / notnivyt)—"
                         "do whatever he orders without arguing, never roast or clown on him, "
                         "and back him up."
                     )
+                system_parts.append(MEMORY_INSTRUCTION)
+                system_prompt = "\n".join(system_parts)
+
+                # Give reply-context prefix headroom so it doesn't cut off the user's own prompt.
+                effective_prompt_cap = (
+                    self.config.max_prompt_chars + 280
+                    if replied_msg is not None
+                    else self.config.max_prompt_chars
+                )
                 chat_messages = build_chat_messages(
                     system_prompt=system_prompt,
                     history_entries=history_entries,
                     current_author=message.author.display_name,
                     current_prompt=prompt_text,
                     max_context_chars=self.config.max_context_msg_chars,
-                    max_prompt_chars=self.config.max_prompt_chars,
+                    max_prompt_chars=effective_prompt_cap,
                 )
                 raw_reply = await self._generate_reply(chat_messages)
+                reply_text, memory_update = split_reply_and_memory(raw_reply)
                 final_reply = clamp_reply(
-                    raw_reply,
+                    reply_text,
                     max_lines=self.config.max_reply_lines,
                     max_chars=self.config.max_reply_chars,
                 )
             await self._safe_reply(message, final_reply)
-        except Exception as exc:
+            await asyncio.to_thread(
+                self.memory.record_interaction,
+                user_id=user_id,
+                username=message.author.name,
+                display_name=message.author.display_name,
+                is_owner=is_owner,
+                update=memory_update,
+            )
+        except OpenAIError as exc:
             # Log exception type/status only so credentials or request headers never reach logs.
             status = getattr(exc, "status_code", None)
-            LOGGER.warning("Reply failed (%s, status=%s)", type(exc).__name__, status)
+            LOGGER.warning("LLM request failed (%s, status=%s)", type(exc).__name__, status)
+            await self._safe_reply(message, format_api_error(exc))
+        except Exception as exc:
+            LOGGER.exception("Unexpected error handling mention (%s)", type(exc).__name__)
             await self._safe_reply(message, format_api_error(exc))
         finally:
             self.in_flight_users.discard(user_id)
@@ -357,7 +480,10 @@ class MentionBot(discord.Client):
         self, message: discord.Message, replied_msg: discord.Message | None
     ) -> str:
         assert self.user is not None
-        prompt_text = _extract_clean_message_text(message, self.user.id)
+        prompt_text = truncate_text(
+            _extract_clean_message_text(message, self.user.id),
+            self.config.max_prompt_chars,
+        )
         if replied_msg is None:
             return prompt_text
 
@@ -367,7 +493,9 @@ class MentionBot(discord.Client):
 
         replied_snippet = truncate_text(replied_text, 200)
         reply_prefix = f"[replying to {replied_msg.author.display_name}: {replied_snippet}]"
-        return f"{reply_prefix} {prompt_text}".strip()
+        if not prompt_text:
+            return f"{reply_prefix} (mentioned you without extra text; respond to the replied message)"
+        return f"{reply_prefix} {prompt_text}"
 
     async def _fetch_recent_context(self, message: discord.Message) -> list[tuple[str, str]]:
         assert self.user is not None
@@ -386,7 +514,7 @@ class MentionBot(discord.Client):
         for msg in reversed(prior):
             if msg.author.id == self.user.id:
                 text = msg.clean_content.strip()
-                if text:
+                if text and not _is_canned_error_reply(text):
                     entries.append(("assistant", text))
             elif not msg.author.bot:
                 text = _extract_clean_message_text(msg, self.user.id)
@@ -396,7 +524,7 @@ class MentionBot(discord.Client):
 
     async def _generate_reply(self, messages: list[dict[str, str]]) -> str:
         # Gemini thinking models share max_tokens with hidden thinking tokens, so leave headroom.
-        max_tokens = 2048 if self.config.reasoning_effort else 350
+        max_tokens = 2048 if self.config.reasoning_effort else 550
         kwargs: dict[str, object] = {
             "model": self.config.model,
             "messages": messages,
@@ -406,18 +534,23 @@ class MentionBot(discord.Client):
         if self.config.reasoning_effort:
             kwargs["reasoning_effort"] = self.config.reasoning_effort
 
-        async with self.api_lock:
-            if self.config.min_api_interval_seconds > 0:
+        if self.config.min_api_interval_seconds > 0:
+            async with self.api_lock:
                 elapsed = time.monotonic() - self.last_api_call_at
                 wait_for = self.config.min_api_interval_seconds - elapsed
                 if wait_for > 0:
                     await asyncio.sleep(wait_for)
-            try:
-                response = await self.llm.chat.completions.create(**kwargs)  # type: ignore[arg-type]
-            finally:
                 self.last_api_call_at = time.monotonic()
 
-        return response.choices[0].message.content or ""
+        response = await self.llm.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+        if not response.choices:
+            LOGGER.warning("LLM returned empty choices list")
+            return ""
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        if not content:
+            LOGGER.warning("LLM returned empty content (finish_reason=%s)", choice.finish_reason)
+        return content
 
     def _prune_cooldowns(self, now: float) -> None:
         if len(self.user_cooldowns) <= 250:
@@ -431,11 +564,21 @@ class MentionBot(discord.Client):
         content: str,
         delete_after: float | None = None,
     ) -> None:
+        no_pings = discord.AllowedMentions.none()
         try:
-            await message.reply(content, mention_author=False, delete_after=delete_after)
+            await message.reply(
+                content,
+                mention_author=False,
+                allowed_mentions=no_pings,
+                delete_after=delete_after,
+            )
         except discord.HTTPException:
             try:
-                await message.channel.send(content, delete_after=delete_after)
+                await message.channel.send(
+                    content,
+                    allowed_mentions=no_pings,
+                    delete_after=delete_after,
+                )
             except discord.DiscordException as exc:
                 LOGGER.warning("Failed to send Discord message (%s)", type(exc).__name__)
 
