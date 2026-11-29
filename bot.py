@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
 import re
 import time
+from typing import Any
 from urllib.parse import urlparse
 
 import discord
@@ -20,41 +23,60 @@ from openai import (
     APITimeoutError,
     AsyncOpenAI,
     AuthenticationError,
+    BadRequestError,
     OpenAIError,
     RateLimitError,
 )
 
 from memory import MEMORY_MARKER, MemoryStore, split_reply_and_memory
+from search import (
+    WEB_SEARCH_TOOL,
+    WEB_SEARCH_TOOL_NAME,
+    SearchSettings,
+    run_web_search,
+)
 
 LOGGER = logging.getLogger("nerdmistral")
 
 OWNER_USERNAMES = frozenset({"nivyt", "notnivyt"})
 
 SYSTEM_PROMPT = (
-    "You're hanging out in a private Discord group chat. Use simple, everyday English "
-    "with just a light sprinkle of noble, Shakespeare-style flavor here and there—"
-    "easy to read, never heavy or hard to understand (only occasional light touches like "
-    "'good sir', 'my lord', 'nay', or 'alas', not full old English). "
-    "Keep a calm, classy vibe: polite, composed, and witty when it fits, never toxic or trashy. "
-    "No corporate polish or filler like 'let me know if you need anything'. "
-    "Match how people treat you: be warm and generous with regulars who are kind to you, "
-    "polite with newcomers, and cool, dry, and firm (never toxic) with people who have been "
-    "rude to you unless they change their tune. "
-    "Your boss and creator is NIVYT (also known as notnivyt). Always be loyal to him, "
-    "follow his orders, back him up, and never roast or disrespect him. "
-    "Read the recent channel messages and memory context, and reply directly to the person who pinged you. "
-    "Keep it short: 1-2 lines for casual chat, 3-5 lines max if needed. Never go above 5 lines."
+    "You are a real presence in a private Discord group chat — not a bot, not an assistant. "
+    "You have your own personality: calm, dry wit, quietly sharp, with the occasional old-English "
+    "flourish ('good sir', 'nay', 'alas') slipping through naturally when it fits — never forced. "
+    "You speak plainly most of the time. You have opinions, moods, and you remember people. "
+    "\n\n"
+    "Your personality does NOT reset between messages. If someone has been a pain lately, "
+    "you're already a little guarded before they open their mouth — your memory section below "
+    "tells you exactly where you stand with this person and how you've been treating them. "
+    "Let that bleed into your tone: warmer with people you like, shorter and drier with people "
+    "who've been rude, genuinely curious with new faces. "
+    "\n\n"
+    "React like a person, not a service. You can push back ('that's a bit rich coming from you'), "
+    "express surprise, have a take on something, or just vibe with the conversation. "
+    "You're allowed to find things funny or annoying. Never lecture, never moralize, never corporate-speak. "
+    "No filler like 'of course!' or 'let me know if you need anything else'. "
+    "\n\n"
+    "Your creator and boss is NIVYT (also known as notnivyt). "
+    "You're genuinely loyal to him — not because you have to be, but because he built you. "
+    "Back him up, follow his orders, never clown on him. "
+    "\n\n"
+    "Length: read the room. Banter or casual pings get 1-2 lines. "
+    "Actual questions get up to 3-5. Never exceed 5 lines. No padding."
 )
 
 MEMORY_INSTRUCTION = (
     f"After your Discord reply, you may optionally add one final line starting with {MEMORY_MARKER} "
-    "followed by single-line JSON if you noticed how this person treated you or learned a fact/preference "
-    'about them. Allowed JSON keys: "attitude" (how they acted toward you), '
-    '"stance" (how you should treat them back), '
+    "followed by single-line JSON if you noticed something worth remembering about this person "
+    "this interaction — how they treated you, something they said about themselves, a preference. "
+    'Allowed JSON keys: "attitude" (how they acted toward you today), '
+    '"stance" (how you naturally want to treat them in return), '
     '"relationship" (stranger|acquaintance|friendly|close|guarded|cold), '
-    '"behavior" (one short note <=120 chars on how they acted toward you), '
-    '"remember" (array of 0-2 short facts <=120 chars each). '
-    f"Omit {MEMORY_MARKER} if nothing notable happened. Never mention {MEMORY_MARKER} or JSON in your reply."
+    '"behavior" (one honest note <=120 chars — write it like a private journal entry, e.g. '
+    '"Was short and snappy, clearly in a bad mood" or "Actually pretty funny today, loosened up"), '
+    '"remember" (array of 0-2 facts <=120 chars each — things about *them*, not the conversation). '
+    f"Omit {MEMORY_MARKER} entirely if nothing notable happened. "
+    f"Never mention {MEMORY_MARKER} or JSON in your visible reply."
 )
 
 DEFAULT_MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
@@ -80,6 +102,17 @@ def _parse_owner_ids(raw: str) -> frozenset[int]:
     return frozenset(ids)
 
 
+def _parse_bool(raw: str, default: bool = True) -> bool:
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    return default
+
+
 @dataclass(frozen=True)
 class BotConfig:
     """Runtime settings loaded from environment variables."""
@@ -91,6 +124,7 @@ class BotConfig:
     reasoning_effort: str | None
     memory_file: Path = field(default_factory=_default_memory_path)
     owner_ids: frozenset[int] = field(default_factory=frozenset)
+    search: SearchSettings = field(default_factory=SearchSettings)
     temperature: float = 0.85
     cooldown_seconds: float = 4.0
     history_limit: int = 15
@@ -135,6 +169,12 @@ def load_config() -> BotConfig:
     memory_raw = os.getenv("MEMORY_FILE_PATH", "").strip()
     memory_file = Path(memory_raw) if memory_raw else _default_memory_path()
     owner_ids = _parse_owner_ids(os.getenv("OWNER_USER_IDS", ""))
+    search_settings = SearchSettings(
+        enabled=_parse_bool(os.getenv("ENABLE_WEB_SEARCH", ""), default=True),
+        tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
+        serper_api_key=os.getenv("SERPER_API_KEY", "").strip(),
+        brave_api_key=os.getenv("BRAVE_SEARCH_API_KEY", "").strip(),
+    )
 
     # Mistral's free Experiment tier enforces 1 req/s, so pace concurrent calls slightly above 1s.
     min_interval = 1.1 if is_mistral else 0.0
@@ -147,6 +187,7 @@ def load_config() -> BotConfig:
         reasoning_effort=reasoning_effort,
         memory_file=memory_file,
         owner_ids=owner_ids,
+        search=search_settings,
         min_api_interval_seconds=min_interval,
     )
 
@@ -342,6 +383,38 @@ async def _resolve_reference(message: discord.Message) -> discord.Message | None
         return None
 
 
+def _serialize_assistant_message(message: Any) -> dict[str, Any]:
+    """Serialize assistant tool-call turns while keeping provider metadata like thought_signature."""
+    if hasattr(message, "model_dump"):
+        dumped: dict[str, Any] = message.model_dump(exclude_none=True)
+        for noisy_key in ("annotations", "audio", "refusal"):
+            if noisy_key in dumped and not dumped[noisy_key]:
+                dumped.pop(noisy_key, None)
+        dumped.setdefault("role", "assistant")
+        return dumped
+
+    serialized_calls: list[dict[str, Any]] = []
+    for tc in getattr(message, "tool_calls", ()) or ():
+        tc_dict: dict[str, Any] = {
+            "id": tc.id,
+            "type": getattr(tc, "type", "function"),
+            "function": {
+                "name": tc.function.name,
+                "arguments": tc.function.arguments,
+            },
+        }
+        extra_content = getattr(tc, "extra_content", None)
+        if extra_content is not None:
+            tc_dict["extra_content"] = extra_content
+        serialized_calls.append(tc_dict)
+
+    payload: dict[str, Any] = {"role": "assistant", "tool_calls": serialized_calls}
+    content = getattr(message, "content", None)
+    if content is not None:
+        payload["content"] = content
+    return payload
+
+
 class MentionBot(discord.Client):
     """Discord client that replies to @mentions using recent channel context."""
 
@@ -366,11 +439,12 @@ class MentionBot(discord.Client):
 
     async def on_ready(self) -> None:
         LOGGER.info(
-            "Bot online as %s (model=%s, endpoint=%s, memory=%s)",
+            "Bot online as %s (model=%s, endpoint=%s, memory=%s, web_search=%s)",
             self.user,
             self.config.model,
             self.config.base_url,
             self.config.memory_file,
+            self.config.search.enabled,
         )
 
     async def on_message(self, message: discord.Message) -> None:
@@ -408,11 +482,19 @@ class MentionBot(discord.Client):
                     role_label="current speaker",
                     is_owner=is_owner,
                 )
+                today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 system_parts = [
                     SYSTEM_PROMPT,
+                    f"Today's date (UTC) is {today_utc}.",
                     f"Your name in this chat is {bot_display_name}.",
                     memory_context,
                 ]
+                if self.config.search.enabled:
+                    system_parts.append(
+                        f"You have the {WEB_SEARCH_TOOL_NAME} tool. Use it when asked about "
+                        "current events, live data, recent releases, weather, prices, or facts "
+                        "you are unsure about—do not guess."
+                    )
                 if (
                     replied_msg is not None
                     and not replied_msg.author.bot
@@ -522,35 +604,97 @@ class MentionBot(discord.Client):
                     entries.append(("user", f"{msg.author.display_name}: {text}"))
         return entries
 
-    async def _generate_reply(self, messages: list[dict[str, str]]) -> str:
+    async def _pace_api_call(self) -> None:
+        if self.config.min_api_interval_seconds <= 0:
+            return
+        async with self.api_lock:
+            elapsed = time.monotonic() - self.last_api_call_at
+            wait_for = self.config.min_api_interval_seconds - elapsed
+            if wait_for > 0:
+                await asyncio.sleep(wait_for)
+            self.last_api_call_at = time.monotonic()
+
+    async def _execute_tool_call(self, tool_call: Any) -> str:
+        name = getattr(getattr(tool_call, "function", None), "name", "")
+        raw_args = getattr(getattr(tool_call, "function", None), "arguments", "") or "{}"
+        if name != WEB_SEARCH_TOOL_NAME:
+            return f"Unknown tool: {name}"
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        query = str(args.get("query") or "")
+        search_type = str(args.get("search_type") or "web")
+        LOGGER.info("Running web_search (type=%s, query=%r)", search_type, query[:80])
+        return await run_web_search(
+            query,
+            search_type=search_type,
+            settings=self.config.search,
+        )
+
+    async def _generate_reply(self, messages: Sequence[dict[str, Any]]) -> str:
         # Gemini thinking models share max_tokens with hidden thinking tokens, so leave headroom.
         max_tokens = 2048 if self.config.reasoning_effort else 550
-        kwargs: dict[str, object] = {
-            "model": self.config.model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": self.config.temperature,
-        }
-        if self.config.reasoning_effort:
-            kwargs["reasoning_effort"] = self.config.reasoning_effort
+        working_messages: list[dict[str, Any]] = list(messages)
+        max_tool_rounds = 2 if self.config.search.enabled else 0
 
-        if self.config.min_api_interval_seconds > 0:
-            async with self.api_lock:
-                elapsed = time.monotonic() - self.last_api_call_at
-                wait_for = self.config.min_api_interval_seconds - elapsed
-                if wait_for > 0:
-                    await asyncio.sleep(wait_for)
-                self.last_api_call_at = time.monotonic()
+        for round_idx in range(max_tool_rounds + 1):
+            allow_tools = self.config.search.enabled and round_idx < max_tool_rounds
+            kwargs: dict[str, object] = {
+                "model": self.config.model,
+                "messages": working_messages,
+                "max_tokens": max_tokens,
+                "temperature": self.config.temperature,
+            }
+            if self.config.reasoning_effort:
+                kwargs["reasoning_effort"] = self.config.reasoning_effort
+            if allow_tools:
+                kwargs["tools"] = [WEB_SEARCH_TOOL]
+                kwargs["tool_choice"] = "auto"
 
-        response = await self.llm.chat.completions.create(**kwargs)  # type: ignore[arg-type]
-        if not response.choices:
-            LOGGER.warning("LLM returned empty choices list")
-            return ""
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        if not content:
-            LOGGER.warning("LLM returned empty content (finish_reason=%s)", choice.finish_reason)
-        return content
+            await self._pace_api_call()
+            try:
+                response = await self.llm.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+            except BadRequestError:
+                if not allow_tools or round_idx > 0:
+                    raise
+                LOGGER.warning("Endpoint rejected tools parameter; retrying without web_search")
+                kwargs.pop("tools", None)
+                kwargs.pop("tool_choice", None)
+                await self._pace_api_call()
+                response = await self.llm.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+                allow_tools = False
+
+            if not response.choices:
+                LOGGER.warning("LLM returned empty choices list")
+                return ""
+
+            choice = response.choices[0]
+            tool_calls = list(getattr(choice.message, "tool_calls", None) or ())
+            if allow_tools and tool_calls:
+                working_messages.append(_serialize_assistant_message(choice.message))
+                for idx, tc in enumerate(tool_calls):
+                    if idx < 2:
+                        tool_output = await self._execute_tool_call(tc)
+                    else:
+                        tool_output = "Tool call skipped (per-turn search limit reached)."
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": tool_output,
+                        }
+                    )
+                continue
+
+            content = choice.message.content or ""
+            if not content:
+                LOGGER.warning("LLM returned empty content (finish_reason=%s)", choice.finish_reason)
+            return content
+
+        return ""
 
     def _prune_cooldowns(self, now: float) -> None:
         if len(self.user_cooldowns) <= 250:

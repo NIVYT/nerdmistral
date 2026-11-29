@@ -1,6 +1,6 @@
 # nerdmistral
 
-A lightweight Discord bot that replies when `@mentioned`, reads the last 15 channel messages for context, keeps answers within 5 lines, and maintains persistent per-user memory in `memory.json` so it remembers how people treat it and responds in kind.
+A lightweight Discord bot that replies when `@mentioned`, reads the last 15 channel messages for context, keeps answers within 5 lines, searches the live web when needed (`web_search`), and maintains persistent per-user memory in `memory.json` so it remembers how people treat it and responds in kind.
 
 ## Setup
 

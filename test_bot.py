@@ -4,16 +4,18 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import discord
 import httpx
-from openai import APITimeoutError, AuthenticationError, RateLimitError
+from openai import APITimeoutError, AuthenticationError, BadRequestError, RateLimitError
+from openai.types.chat import ChatCompletionMessage
 
 from bot import (
     BotConfig,
     MentionBot,
     _is_owner,
+    _serialize_assistant_message,
     build_chat_messages,
     clamp_reply,
     clean_discord_text,
@@ -26,6 +28,7 @@ from memory import (
     MemoryUpdate,
     split_reply_and_memory,
 )
+from search import SearchResult, SearchSettings, format_search_results, run_web_search
 
 
 def _fake_response(status_code: int) -> httpx.Response:
@@ -309,6 +312,174 @@ class MentionBotMemoryFlowTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cool, dry, and brief", second_system)
             self.assertIn("Tends to be impatient", second_system)
 
+            await bot.close()
+
+
+class WebSearchTest(unittest.IsolatedAsyncioTestCase):
+    def test_format_search_results_strips_html_and_caps_length(self) -> None:
+        results = [
+            SearchResult(
+                title="<b>Python</b> Docs",
+                url="https://docs.python.org",
+                snippet='<span class="searchmatch">Latest</span> release notes &amp; info ' + ("x" * 300),
+                published="2026-11-29",
+            )
+        ]
+        formatted = format_search_results("python docs", results, source="ddgs", max_chars=500)
+        self.assertIn("Python Docs [2026-11-29]", formatted)
+        self.assertIn("Latest release notes & info", formatted)
+        self.assertNotIn("<span", formatted)
+        self.assertLessEqual(len(formatted), 500)
+
+    def test_serialize_assistant_message_preserves_thought_signature(self) -> None:
+        msg = ChatCompletionMessage.model_validate(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query":"test"}'},
+                        "extra_content": {"google": {"thought_signature": "sig_123"}},
+                    }
+                ],
+            }
+        )
+        dumped = _serialize_assistant_message(msg)
+        self.assertEqual(
+            dumped["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_123",
+        )
+
+    async def test_run_web_search_falls_back_to_wikipedia_when_ddgs_empty(self) -> None:
+        with (
+            patch("search._search_ddgs_sync", return_value=[]),
+            patch(
+                "search._search_wikipedia",
+                new=AsyncMock(
+                    return_value=[
+                        SearchResult(
+                            title="Python",
+                            url="https://en.wikipedia.org/wiki/Python",
+                            snippet="A programming language.",
+                        )
+                    ]
+                ),
+            ),
+        ):
+            out = await run_web_search("python")
+        self.assertIn("source: wikipedia", out)
+        self.assertIn("A programming language.", out)
+
+    async def test_mention_bot_executes_web_search_tool_loop_and_thought_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = BotConfig(
+                discord_token="dummy-token",
+                api_key="dummy-key",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                model="gemini-3.5-flash-lite",
+                reasoning_effort="low",
+                memory_file=Path(tmpdir) / "memory.json",
+                cooldown_seconds=0.0,
+                min_api_interval_seconds=0.0,
+                search=SearchSettings(enabled=True),
+            )
+            bot = MentionBot(config)
+
+            first_msg = ChatCompletionMessage.model_validate(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_abc",
+                            "type": "function",
+                            "function": {
+                                "name": "web_search",
+                                "arguments": '{"query":"latest python release","search_type":"news"}',
+                            },
+                            "extra_content": {"google": {"thought_signature": "sig_xyz"}},
+                        }
+                    ],
+                }
+            )
+            second_msg = SimpleNamespace(content="Python 3.15.2 is the latest, good sir.", tool_calls=None)
+            seen_payloads: list[dict[str, object]] = []
+            calls = iter(
+                [
+                    SimpleNamespace(choices=[SimpleNamespace(message=first_msg, finish_reason="tool_calls")]),
+                    SimpleNamespace(choices=[SimpleNamespace(message=second_msg, finish_reason="stop")]),
+                ]
+            )
+
+            async def fake_create(**kwargs: object) -> object:
+                seen_payloads.append(
+                    {
+                        "messages": [dict(m) for m in kwargs["messages"]],  # type: ignore[index]
+                        "has_tools": "tools" in kwargs,
+                    }
+                )
+                return next(calls)
+
+            bot.llm.chat.completions.create = fake_create  # type: ignore[method-assign]
+
+            with patch("bot.run_web_search", new=AsyncMock(return_value="1. Python 3.15.2 released")) as mock_ws:
+                reply = await bot._generate_reply(
+                    [
+                        {"role": "system", "content": "SYS"},
+                        {"role": "user", "content": "Alex: what is the latest python release?"},
+                    ]
+                )
+
+            mock_ws.assert_awaited_once()
+            self.assertEqual(mock_ws.call_args.args[0], "latest python release")
+            self.assertEqual(mock_ws.call_args.kwargs["search_type"], "news")
+            self.assertEqual(reply, "Python 3.15.2 is the latest, good sir.")
+            self.assertTrue(seen_payloads[0]["has_tools"])
+            second_msgs = seen_payloads[1]["messages"]
+            assert isinstance(second_msgs, list)
+            self.assertEqual(
+                second_msgs[2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+                "sig_xyz",
+            )
+            self.assertEqual(second_msgs[3]["role"], "tool")
+            self.assertEqual(second_msgs[3]["tool_call_id"], "call_abc")
+            self.assertIn("Python 3.15.2 released", second_msgs[3]["content"])
+
+            await bot.close()
+
+    async def test_generate_reply_retries_without_tools_on_400(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = BotConfig(
+                discord_token="dummy-token",
+                api_key="dummy-key",
+                base_url="https://example.com/v1",
+                model="custom-no-tools",
+                reasoning_effort=None,
+                memory_file=Path(tmpdir) / "memory.json",
+                cooldown_seconds=0.0,
+                min_api_interval_seconds=0.0,
+                search=SearchSettings(enabled=True),
+            )
+            bot = MentionBot(config)
+            attempts = 0
+
+            async def fake_create(**kwargs: object) -> object:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    self.assertIn("tools", kwargs)
+                    raise BadRequestError("tools unsupported", response=_fake_response(400), body=None)
+                self.assertNotIn("tools", kwargs)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="Fallback works!", tool_calls=None), finish_reason="stop")]
+                )
+
+            bot.llm.chat.completions.create = fake_create  # type: ignore[method-assign]
+            reply = await bot._generate_reply([{"role": "user", "content": "hi"}])
+            self.assertEqual(reply, "Fallback works!")
+            self.assertEqual(attempts, 2)
             await bot.close()
 
 
